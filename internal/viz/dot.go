@@ -15,11 +15,11 @@ digraph "{{ .Name }}" {
 	size = "7.5,10"; ranksep="2.5 equally"; ratio=auto;
 
 {{ range .Nodes }}
-        node [label="{{ .Label }}",color="{{ .Color }}",type="{{ .Type }}"]; n{{ .ID }};
+        node [label={{ .Label }},color={{ .Color }},type={{ .Type }}{{ if .Tooltip }},tooltip={{ .Tooltip }}{{ end }}]; n{{ .ID }};
 {{ end }}
 
 {{ range .Edges }}
-        n{{ .Source }} -> n{{ .Destination }} [label="{{ .Label }}"];
+        n{{ .Source }} -> n{{ .Destination }} [label={{ .Label }}];
 {{ end }}
 }
 `
@@ -31,10 +31,11 @@ type dotEdge struct {
 }
 
 type dotNode struct {
-	ID    string
-	Label string
-	Color string
-	Type  string
+	ID      string
+	Label   string
+	Color   string
+	Type    string
+	Tooltip string
 }
 
 type dotGraph struct {
@@ -47,22 +48,28 @@ type dotGraph struct {
 func WriteDOTData(output io.Writer, nodes []Node, edges []Edge) error {
 	// TODO: Add more OAM types and colors
 	colors := map[string]string{
-		"FQDN":      "green",
-		"domain":    "red",
-		"IPAddress": "orange",
-		"RIROrg":    "cyan",
-		"Netblock":  "pink",
-		"ASN":       "blue",
+		"FQDN":                   "green",
+		"domain":                 "red",
+		"IPAddress":              "orange",
+		"RIROrg":                 "cyan",
+		"Netblock":               "pink",
+		"ASN":                    "blue",
+		siteProbeObservationType: "slateblue",
 	}
 
 	graph := &dotGraph{Name: "OWASP Amass Network Mapping"}
 
 	for idx, node := range nodes {
+		var tooltip string
+		if node.Type == siteProbeObservationType {
+			tooltip = strconv.Quote(node.Title)
+		}
 		graph.Nodes = append(graph.Nodes, dotNode{
-			ID:    strconv.Itoa(idx + 1),
-			Label: node.Label,
-			Color: colors[node.Type],
-			Type:  node.Type,
+			ID:      strconv.Itoa(idx + 1),
+			Label:   strconv.Quote(node.Label),
+			Color:   strconv.Quote(colors[node.Type]),
+			Type:    strconv.Quote(node.Type),
+			Tooltip: tooltip,
 		})
 	}
 
@@ -70,7 +77,7 @@ func WriteDOTData(output io.Writer, nodes []Node, edges []Edge) error {
 		graph.Edges = append(graph.Edges, dotEdge{
 			Source:      strconv.Itoa(edge.From + 1),
 			Destination: strconv.Itoa(edge.To + 1),
-			Label:       edge.Title,
+			Label:       strconv.Quote(edge.Title),
 		})
 	}
 

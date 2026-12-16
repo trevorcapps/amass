@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	biter "github.com/biter777/countries"
@@ -37,6 +38,7 @@ type parseRequest struct {
 var postalReqAvail chan struct{}
 var postalResponseAvail chan bool
 var postalHost, postalPort string
+var startPostalHeartbeat = sync.OnceFunc(func() { go postalServerHeartbeat() })
 
 func init() {
 	postalHost = os.Getenv("POSTAL_SERVER_HOST")
@@ -51,7 +53,6 @@ func init() {
 
 	postalReqAvail = make(chan struct{}, 1)
 	postalResponseAvail = make(chan bool, 1)
-	go postalServerHeartbeat()
 }
 
 func CountryToAlpha2Code(country string) string {
@@ -156,6 +157,7 @@ func checkPostalServerHealth() bool {
 }
 
 func isPostalServerAvailable() bool {
+	startPostalHeartbeat()
 	postalReqAvail <- struct{}{}
 	return <-postalResponseAvail
 }

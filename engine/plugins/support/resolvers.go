@@ -9,6 +9,7 @@ import (
 	"errors"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -90,10 +91,12 @@ var baselineResolvers = []baseline{
 	{"38.132.106.139", 1},  // CyberGhost
 }
 
-var trusted *pool.Pool
+// Initialize DNS sockets on the first query so offline commands can start without them.
+var getTrustedResolvers = sync.OnceValue(trustedResolvers)
 var detector *wildcards.Detector
 
 func PerformQuery(ctx context.Context, name string, qtype uint16) ([]dns.RR, error) {
+	trusted := getTrustedResolvers()
 	for i := 1; i <= 10; i++ {
 		msg := utils.QueryMsg(name, qtype)
 		if qtype == dns.TypePTR {

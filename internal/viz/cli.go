@@ -7,6 +7,7 @@ package viz
 import (
 	"bytes"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 
 const (
 	TimeFormat  string = "01/02 15:04:05 2006 MST"
-	UsageMsg    string = "-d3|-dot|-gexf [options] -d domain"
+	UsageMsg    string = "-d3|-dot|-gexf [options] [-d domain] [-siteprobe report.csv]"
 	Description string = "Analyze OAM data to generate graph visualizations"
 )
 
@@ -40,6 +41,7 @@ type Args struct {
 		ConfigFile    string
 		Directory     string
 		Domains       string
+		SiteProbe     string
 		Output        string
 		AllFilePrefix string
 	}
@@ -55,6 +57,7 @@ func NewFlagset(args *Args, errorHandling flag.ErrorHandling) *flag.FlagSet {
 	fs.StringVar(&args.Filepaths.ConfigFile, "config", "", "Path to the YAML configuration file")
 	fs.StringVar(&args.Filepaths.Directory, "dir", "", "Path to the directory containing the graph database")
 	fs.StringVar(&args.Filepaths.Domains, "df", "", "Path to a file providing registered domain names")
+	fs.StringVar(&args.Filepaths.SiteProbe, "siteprobe", "", "Read observations from a SiteProbe CSV report")
 	fs.StringVar(&args.Filepaths.Output, "o", "", "Path to the directory for output files being generated")
 	fs.StringVar(&args.Filepaths.AllFilePrefix, "oA", "", "Path prefix used for naming all output files")
 	fs.BoolVar(&args.Options.D3, "d3", false, "Generate the D3 v4 force simulation HTML file")
@@ -115,8 +118,8 @@ func CLIWorkflow(cmdName string, clArgs []string) {
 		}
 		args.Domains.InsertMany(list...)
 	}
-	if args.Domains.Len() == 0 {
-		_, _ = afmt.R.Fprintln(color.Error, "No root domain names were provided")
+	if args.Domains.Len() == 0 && args.Filepaths.SiteProbe == "" {
+		_, _ = afmt.R.Fprintln(color.Error, "Provide root domain names or a SiteProbe CSV")
 		os.Exit(1)
 	}
 	// Make sure at least one graph file format has been identified on the command-line
@@ -135,27 +138,12 @@ func CLIWorkflow(cmdName string, clArgs []string) {
 		}
 	}
 
-	cfg := config.NewConfig()
-	// Check if a configuration file was provided, and if so, load the settings
-	if err := config.AcquireConfig(args.Filepaths.Directory, args.Filepaths.ConfigFile, cfg); err == nil {
-		if args.Filepaths.Directory == "" {
-			args.Filepaths.Directory = cfg.Dir
-		}
-		if args.Domains.Len() == 0 {
-			args.Domains.InsertMany(cfg.Domains()...)
-		}
-	} else if args.Filepaths.ConfigFile != "" {
-		_, _ = afmt.R.Fprintf(color.Error, "Failed to load the configuration file: %v\n", err)
+	domains := args.Domains.Slice()
+	nodes, edges, err := loadVisualization(&args, domains, start)
+	if err != nil {
+		_, _ = afmt.R.Fprintln(color.Error, err)
 		os.Exit(1)
 	}
-	// Connect with the graph database containing the enumeration data
-	db := tools.OpenGraphDatabase(cfg)
-	if db == nil {
-		_, _ = afmt.R.Fprintln(color.Error, "Failed to connect with the database")
-		os.Exit(1)
-	}
-	// Obtain the visualization nodes & edges from the graph
-	nodes, edges := VizData(args.Domains.Slice(), start, db)
 	// Get the directory to save the files into
 	dir := args.Filepaths.Directory
 	if pwd, err := os.Getwd(); err == nil {
@@ -169,28 +157,59 @@ func CLIWorkflow(cmdName string, clArgs []string) {
 	}
 
 	if args.Filepaths.Output != "" {
-		if finfo, err := os.Stat(args.Filepaths.Output); os.IsNotExist(err) || !finfo.IsDir() {
+		if finfo, err := os.Stat(args.Filepaths.Output); err != nil || !finfo.IsDir() {
 			_, _ = afmt.R.Fprintln(color.Error, "The output location does not exist or is not a directory")
 			os.Exit(1)
 		}
 		dir = args.Filepaths.Output
 	}
-	if args.Options.D3 {
-		path := filepath.Join(dir, prefix+".html")
-		err = writeGraphOutputFile("d3", path, nodes, edges)
+	for _, output := range []struct {
+		enabled bool
+		format  string
+		ext     string
+	}{
+		{args.Options.D3, "d3", ".html"},
+		{args.Options.DOT, "dot", ".dot"},
+		{args.Options.GEXF, "gexf", ".gexf"},
+	} {
+		if output.enabled {
+			path := filepath.Join(dir, prefix+output.ext)
+			if err := writeGraphOutputFile(output.format, path, nodes, edges); err != nil {
+				_, _ = afmt.R.Fprintf(color.Error, "Failed to write the output file: %v\n", err)
+				os.Exit(1)
+			}
+		}
 	}
-	if args.Options.DOT {
-		path := filepath.Join(dir, prefix+".dot")
-		err = writeGraphOutputFile("dot", path, nodes, edges)
+}
+
+func loadVisualization(args *Args, domains []string, start time.Time) ([]Node, []Edge, error) {
+	var nodes []Node
+	var edges []Edge
+	if len(domains) > 0 {
+		cfg := config.NewConfig()
+		if err := config.AcquireConfig(args.Filepaths.Directory, args.Filepaths.ConfigFile, cfg); err == nil {
+			if args.Filepaths.Directory == "" {
+				args.Filepaths.Directory = cfg.Dir
+			}
+		} else if args.Filepaths.ConfigFile != "" {
+			return nil, nil, fmt.Errorf("load the configuration file: %w", err)
+		}
+		db := tools.OpenGraphDatabase(cfg)
+		if db == nil {
+			return nil, nil, fmt.Errorf("failed to connect with the database")
+		}
+		defer db.Close()
+		nodes, edges = VizData(domains, start, db)
 	}
-	if args.Options.GEXF {
-		path := filepath.Join(dir, prefix+".gexf")
-		err = writeGraphOutputFile("gexf", path, nodes, edges)
+	if path := args.Filepaths.SiteProbe; path != "" {
+		report, err := os.Open(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open SiteProbe CSV: %w", err)
+		}
+		defer report.Close()
+		return addSiteProbeData(report, domains, start, nodes, edges)
 	}
-	if err != nil {
-		_, _ = afmt.R.Fprintf(color.Error, "Failed to write the output file: %v\n", err)
-		os.Exit(1)
-	}
+	return nodes, edges, nil
 }
 
 func writeGraphOutputFile(t string, path string, nodes []Node, edges []Edge) error {

@@ -12,6 +12,18 @@ The OWASP Amass Project performs network mapping of attack surfaces and external
 
 > You can find additional installation instructions and documentation in the [Amass Docs](https://owasp-amass.github.io/docs) repo.
 
+## Visualize a SiteProbe report
+
+This fork can read a saved [SiteProbe](https://github.com/trevorcapps/siteprobe) CSV in `amass viz` or `oam_viz`. Build the fork from its checkout with `go build -o amass ./cmd/amass`. Pass a report produced by SiteProbe's `-o` flag.
+
+```sh
+./amass viz -siteprobe report.csv -d3 -gexf -dot -oA siteprobe
+```
+
+Open `siteprobe.html` for the interactive D3 view, `siteprobe.gexf` in Gephi, or `siteprobe.dot` in Graphviz. The HTML view loads D3 from its CDN. Each observation shows HTTP status and version, timings, cache headers, TLS verification, and certificate details where available. The graph links URLs and redirects to DNS aliases, addresses, and certificates. Certificate nodes group observations with the same SHA-256 fingerprint.
+
+Add `-d example.com -dir /path/to/amass-data` to overlay the report on an existing Amass graph and scope the report to that domain. Redirects recorded for an in-scope target remain visible when they lead to other domains. The `-since` option also filters SiteProbe rows by observation time. The import reads the CSV at export time and works with older reports. In standalone mode, graph generation reads the CSV without opening an asset database or contacting the reported hosts.
+
 ## Corporate Supporters
 
 [![WhoisXML API Logo](https://raw.githubusercontent.com/owasp-amass/docs/master/images/supporters/whoisxmlapi_logo.png)](https://www.whoisxmlapi.com/)

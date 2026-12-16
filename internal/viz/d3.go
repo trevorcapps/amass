@@ -5,10 +5,8 @@
 package viz
 
 import (
-	"encoding/json"
+	"html/template"
 	"io"
-	"strings"
-	"text/template"
 
 	oam "github.com/owasp-amass/open-asset-model"
 )
@@ -31,6 +29,7 @@ const d3Template = `
             border: 1px solid #999;
             border-radius: 2px;
             pointer-events: none;
+            white-space: pre-wrap;
             opacity: 0;
             z-index: 1;
         }
@@ -43,18 +42,7 @@ const d3Template = `
 <script>
 /* global d3 */
 
-var graph = {
-    nodes: [
-    {{ range .Nodes }}
-        {id: {{.ID }}, num: {{ .Num }}, label: "{{ .Label }}", color: "{{ .Color }}" },
-    {{ end }}
-    ],
-    edges: [
-    {{ range .Edges }}
-        {source: {{ .Source }}, target: {{ .Destination }}, label: "{{ .Label }}" },
-    {{ end }}
-    ]
-};
+var graph = {{ . }};
 
 var graphWidth = window.innerWidth,
     graphHeight = window.innerHeight;
@@ -73,7 +61,7 @@ var div = d3.select("body").append("div")
     .style("opacity", 0);
 
 var r = 9,
-    max = {{ .MaxNum }},
+    max = graph.maxNum,
     simulation = d3.forceSimulation()
         .nodes(graph.nodes)
         .force("link", d3.forceLink()
@@ -180,7 +168,7 @@ function update() {
             .style('opacity', 0.8)
             .style('top', transform.applyY(closeNode.y) + 5 + 'px')
             .style('left', transform.applyX(closeNode.x) + 5 + 'px')
-            .html(closeNode.label);
+            .text(closeNode.label);
     }  else {
         d3.select('#tooltip')
             .style('opacity', 0);
@@ -290,23 +278,22 @@ update();
 `
 
 type d3Edge struct {
-	Source      int
-	Destination int
-	Label       string
+	Source      int    `json:"source"`
+	Destination int    `json:"target"`
+	Label       string `json:"label"`
 }
 
 type d3Node struct {
-	ID    int
-	Num   int
-	Label string
-	Color string
+	ID    int    `json:"id"`
+	Num   int    `json:"num"`
+	Label string `json:"label"`
+	Color string `json:"color"`
 }
 
 type d3Graph struct {
-	Name   string
-	MaxNum int
-	Nodes  []d3Node
-	Edges  []d3Edge
+	MaxNum int      `json:"maxNum"`
+	Nodes  []d3Node `json:"nodes"`
+	Edges  []d3Edge `json:"edges"`
 }
 
 // WriteD3Data generates a HTML file that displays the Amass graph using D3.
@@ -333,18 +320,17 @@ func WriteD3Data(output io.Writer, nodes []Node, edges []Edge) error {
 		string(oam.Service):          "darkslategrey",
 		string(oam.TLSCertificate):   "deeppink",
 		string(oam.URL):              "azure",
+		siteProbeObservationType:     "slateblue",
 	}
 
-	graph := &d3Graph{Name: "OWASP Amass - Attack Surface Mapping"}
+	graph := &d3Graph{MaxNum: 1, Nodes: make([]d3Node, 0, len(nodes)), Edges: make([]d3Edge, 0, len(edges))}
 
 	for idx, node := range nodes {
-		if label, err := json.Marshal(node.Title); err == nil {
-			graph.Nodes = append(graph.Nodes, d3Node{
-				ID:    idx,
-				Label: strings.Trim(string(label), "\""),
-				Color: colors[node.Type],
-			})
-		}
+		graph.Nodes = append(graph.Nodes, d3Node{
+			ID:    idx,
+			Label: node.Title,
+			Color: colors[node.Type],
+		})
 	}
 
 	for _, edge := range edges {
