@@ -9,9 +9,22 @@
         body { margin: 0; font: 14px system-ui, sans-serif; }
         canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
         canvas:active { cursor: grabbing; }
-        #controls { position: fixed; top: 12px; left: 12px; }
-        #fit { font: inherit; padding: 6px 10px; }
-        #status { padding: 6px 10px; background: white; }
+        #controls { position: fixed; top: 12px; left: 12px; right: 12px; pointer-events: none; }
+        #layout-controls { flex-wrap: wrap; gap: 6px; }
+        #layout-controls:not([hidden]) { display: flex; }
+        #layout-controls button {
+            pointer-events: auto;
+            font: inherit;
+            padding: 6px 10px;
+            color: #273444;
+            background: white;
+            border: 1px solid #aab4bd;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        #layout-controls button[aria-pressed="true"] { background: #e7effb; border-color: #5576a1; }
+        #status { display: block; width: fit-content; padding: 6px 10px; background: white; }
+        #status[hidden] { display: none; }
         #tooltip {
             position: fixed;
             top: 0;
@@ -32,8 +45,14 @@
 <body>
     <canvas id="graph-canvas" aria-label="Amass network graph"></canvas>
     <div id="controls">
+        <div id="layout-controls" role="group" aria-label="Graph layout" hidden>
+            <button type="button" data-layout="compact" aria-pressed="true">Compact</button>
+            <button type="button" data-layout="classic" aria-pressed="false">Classic</button>
+            <button type="button" data-layout="connected" aria-pressed="false">Connected groups</button>
+            <button type="button" data-layout="types" aria-pressed="false">Asset types</button>
+            <button type="button" id="fit" hidden>Fit graph</button>
+        </div>
         <span id="status" role="status">Loading graph…</span>
-        <button id="fit" type="button" hidden>Fit graph</button>
     </div>
     <div id="tooltip" hidden></div>
 
@@ -41,55 +60,137 @@
 /* global d3 */
 var graph = {{ . }};
 
-function makeSimulation(nodes, edges, ticks) {
-    return d3.forceSimulation(nodes).stop()
+function makeLayout(input) {
+    const { mode, nodes, edges, ticks, maxDegree, width } = input;
+
+    function connectedGroups() {
+        const parents = nodes.map(node => node.id);
+        function root(id) {
+            while (parents[id] !== id) {
+                parents[id] = parents[parents[id]];
+                id = parents[id];
+            }
+            return id;
+        }
+        for (const edge of edges) parents[root(edge.source.id)] = root(edge.target.id);
+        const groups = d3.nest().key(node => root(node.id)).entries(nodes);
+        return groups.map(group => ({
+            nodes: group.values,
+            label: group.values.length > 1 ? group.values.length.toLocaleString() + " nodes" : ""
+        }));
+    }
+
+    function assetGroups() {
+        const names = new Map([
+            ["FQDN", "Hostnames"], ["IPAddress", "IP addresses"], ["URL", "URLs"],
+            ["TLSCertificate", "TLS certificates"], ["SiteProbeObservation", "SiteProbe observations"]
+        ]);
+        return d3.nest().key(node => node.type).entries(nodes).map(group => {
+            const circles = group.values.map(node => ({ r: node.radius + 3 }));
+            d3.packSiblings(circles);
+            group.values.forEach((node, index) => {
+                node.x = circles[index].x;
+                node.y = circles[index].y;
+            });
+            return { nodes: group.values, label: names.get(group.key) || group.key || "Other assets" };
+        });
+    }
+
+    function packGroups(groups) {
+        const circles = groups.map(group => {
+            const bounds = d3.packEnclose(group.nodes.map(node => ({ x: node.x, y: node.y, r: node.radius })));
+            return { group, bounds, r: bounds.r + (group.label ? 22 : 10) };
+        });
+        circles.sort((a, b) => b.r - a.r);
+        d3.packSiblings(circles);
+        return circles.map(({ group, bounds, x, y, r }, index) => {
+            for (const node of group.nodes) {
+                node.x += x - bounds.x;
+                node.y += y - bounds.y;
+                node.group = index;
+            }
+            return { x, y, r, label: group.label };
+        });
+    }
+
+    function result() {
+        let groups = [];
+        if (mode === "types") groups = packGroups(assetGroups());
+        if (mode === "connected") groups = packGroups(connectedGroups());
+        return { groups, positions: nodes.map(node => [node.x, node.y, node.group]) };
+    }
+
+    if (mode === "types") return { tick() {}, result };
+    const classic = mode === "classic";
+    const degree = node => node.num / maxDegree;
+    const clampWeight = value => Math.max(0.5, Math.min(0.7, value));
+    const link = d3.forceLink(edges).id(node => node.id);
+    if (classic) {
+        link.distance(edge => 100 * clampWeight((degree(edge.source) + degree(edge.target)) / 2))
+            .strength(edge => 1 - clampWeight(Math.max(degree(edge.source), degree(edge.target))));
+    } else {
+        link.distance(44);
+    }
+    const simulation = d3.forceSimulation(nodes).stop()
         .alphaDecay(1 - Math.pow(0.001, 1 / ticks))
-        .force("link", d3.forceLink(edges).id(node => node.id).distance(44))
-        .force("charge", d3.forceManyBody().strength(-90).distanceMax(240))
-        .force("collide", d3.forceCollide(node => node.radius + 2))
+        .force("link", link)
+        .force("charge", d3.forceManyBody()
+            .strength(classic ? node => -300 - 50 * degree(node) : -90)
+            .distanceMax(classic ? width : 240))
+        .force("collide", d3.forceCollide(node => classic ? node.radius * 2.5 : node.radius + 2))
         .force("center", d3.forceCenter());
+    return { tick: () => simulation.tick(), result };
 }
 
 function layoutWorker() {
     self.onmessage = event => {
-        const { library, nodes, edges, ticks } = event.data;
-        importScripts(library);
-        const simulation = makeSimulation(nodes, edges, ticks);
-        for (let i = 0; i < ticks; i++) simulation.tick();
-        self.postMessage(nodes.map(node => [node.x, node.y]));
+        const input = event.data;
+        importScripts(input.library);
+        const layout = makeLayout(input);
+        for (let i = 0; i < input.ticks; i++) layout.tick();
+        self.postMessage(layout.result());
     };
 }
 
 function startLayout(input, finish) {
+    let fallbackFrame;
+    let cancelled = false;
     function layoutInFrames() {
-        const simulation = makeSimulation(input.nodes, input.edges, input.ticks);
+        if (cancelled) return;
+        const layout = makeLayout(input);
         let remaining = input.ticks;
         function step() {
             const deadline = performance.now() + 7;
-            do {
-                simulation.tick();
+            while (remaining > 0 && performance.now() < deadline) {
+                layout.tick();
                 remaining--;
-            } while (remaining > 0 && performance.now() < deadline);
-            if (remaining > 0) requestAnimationFrame(step);
-            else finish(input.nodes.map(node => [node.x, node.y]));
+            }
+            if (remaining > 0) fallbackFrame = requestAnimationFrame(step);
+            else finish(layout.result());
         }
-        requestAnimationFrame(step);
+        fallbackFrame = requestAnimationFrame(step);
     }
 
     // A Blob worker lets the exported HTML open directly from the filesystem.
     let workerURL;
     let worker;
     function cleanup() {
-        if (worker) worker.terminate();
-        if (workerURL) URL.revokeObjectURL(workerURL);
+        if (worker) {
+            worker.terminate();
+            worker = undefined;
+        }
+        if (workerURL) {
+            URL.revokeObjectURL(workerURL);
+            workerURL = undefined;
+        }
     }
     try {
-        const script = makeSimulation.toString() + "\n(" + layoutWorker.toString() + ")();";
+        const script = makeLayout.toString() + "\n(" + layoutWorker.toString() + ")();";
         workerURL = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
         worker = new Worker(workerURL);
         worker.onmessage = event => {
             cleanup();
-            finish(event.data);
+            if (!cancelled) finish(event.data);
         };
         worker.onerror = event => {
             event.preventDefault();
@@ -101,6 +202,11 @@ function startLayout(input, finish) {
         cleanup();
         layoutInFrames();
     }
+    return () => {
+        cancelled = true;
+        cleanup();
+        cancelAnimationFrame(fallbackFrame);
+    };
 }
 
 function openGraph() {
@@ -113,18 +219,23 @@ function openGraph() {
         status.textContent = "Could not load D3. Check your connection and reload.";
         return;
     }
-    status.textContent = "Laying out " + graph.nodes.length.toLocaleString() + " nodes…";
     const canvas = document.getElementById("graph-canvas");
     const context = canvas.getContext("2d");
     const tooltip = document.getElementById("tooltip");
     const fit = document.getElementById("fit");
+    const layoutControls = document.getElementById("layout-controls");
+    const layoutButtons = Array.from(layoutControls.querySelectorAll("[data-layout]"));
+    const layouts = new Map();
     const minScale = 0.001;
     const maxScale = 8;
     let transform = d3.zoomIdentity;
     let width, height, pixelRatio;
     let hitIndex, pointer, hovered, dragged;
+    let groups = [];
+    let maxRadius;
+    let layoutMode, cancelLayout;
     let frame = 0;
-    let edgesPath, nodesByColor;
+    let edgesPath, crossEdgesPath, groupsPath, nodesByColor;
     let geometryDirty = true;
     const surface = d3.select(canvas);
     const zoom = d3.zoom().scaleExtent([minScale, maxScale]).on("zoom", () => {
@@ -133,7 +244,6 @@ function openGraph() {
     });
 
     for (const node of graph.nodes) {
-        node.radius = 3 + 7 * Math.sqrt(node.num / graph.maxNum);
         node.edges = [];
     }
     for (const edge of graph.edges) {
@@ -154,17 +264,21 @@ function openGraph() {
 
     function fitGraph() {
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const node of graph.nodes) {
-            minX = Math.min(minX, node.x - node.radius);
-            minY = Math.min(minY, node.y - node.radius);
-            maxX = Math.max(maxX, node.x + node.radius);
-            maxY = Math.max(maxY, node.y + node.radius);
+        function extend(x, y, radius) {
+            minX = Math.min(minX, x - radius);
+            minY = Math.min(minY, y - radius);
+            maxX = Math.max(maxX, x + radius);
+            maxY = Math.max(maxY, y + radius);
         }
+        for (const node of graph.nodes) extend(node.x, node.y, node.radius);
+        for (const group of groups) extend(group.x, group.y, group.r);
+        const top = Math.min(height / 3, layoutControls.getBoundingClientRect().bottom + 12);
+        const availableHeight = Math.max(1, height - top - 24);
         const scale = Math.max(minScale, Math.min(
-            2, Math.max(1, width - 48) / (maxX - minX), Math.max(1, height - 48) / (maxY - minY)
+            2, Math.max(1, width - 48) / (maxX - minX), availableHeight / (maxY - minY)
         ));
         surface.call(zoom.transform, d3.zoomIdentity
-            .translate((width - (minX + maxX) * scale) / 2, (height - (minY + maxY) * scale) / 2)
+            .translate((width - (minX + maxX) * scale) / 2, top + (availableHeight - (minY + maxY) * scale) / 2)
             .scale(scale));
     }
 
@@ -172,7 +286,7 @@ function openGraph() {
         if (!point || !hitIndex) return;
         const [x, y] = transform.invert(point);
         const minimum = 5 / transform.k;
-        const node = hitIndex.find(x, y, Math.max(10, minimum));
+        const node = hitIndex.find(x, y, Math.max(maxRadius, minimum));
         if (node && Math.hypot(node.x - x, node.y - y) <= Math.max(node.radius, minimum)) return node;
     }
 
@@ -184,7 +298,16 @@ function openGraph() {
     function buildGeometry() {
         // Reuse the same canvas paths during panning, zooming and hover.
         edgesPath = new Path2D();
-        for (const edge of graph.edges) addEdge(edgesPath, edge);
+        crossEdgesPath = new Path2D();
+        for (const edge of graph.edges) {
+            addEdge(edge.from.group === edge.to.group ? edgesPath : crossEdgesPath, edge);
+        }
+        groupsPath = new Path2D();
+        for (const group of groups) {
+            if (!group.label) continue;
+            groupsPath.moveTo(group.x + group.r, group.y);
+            groupsPath.arc(group.x, group.y, group.r, 0, Math.PI * 2);
+        }
         nodesByColor = new Map();
         for (const node of graph.nodes) {
             const color = node.color || "#64748b";
@@ -209,6 +332,14 @@ function openGraph() {
         context.translate(transform.x, transform.y);
         context.scale(transform.k, transform.k);
         context.lineWidth = 1 / transform.k;
+        if (groups.length) {
+            context.fillStyle = "#f6f8fb";
+            context.fill(groupsPath);
+            context.strokeStyle = "#c5d0de";
+            context.stroke(groupsPath);
+            context.strokeStyle = "#e0e7ef";
+            context.stroke(crossEdgesPath);
+        }
         context.strokeStyle = "#aab4bd";
         context.stroke(edgesPath);
 
@@ -225,6 +356,17 @@ function openGraph() {
         }
         context.restore();
 
+        if (groups.length) {
+            context.font = "600 13px system-ui, sans-serif";
+            context.textAlign = "center";
+            context.fillStyle = "#35465a";
+            for (const group of groups) {
+                if (!group.label || group.r * transform.k < 32) continue;
+                const x = transform.applyX(group.x);
+                const y = transform.applyY(group.y - group.r) + 15;
+                if (x >= 0 && x <= width && y >= 0 && y <= height) context.fillText(group.label, x, y);
+            }
+        }
         if (active) {
             // Labels for the active node's links stay legible at any zoom.
             context.font = "12px system-ui, sans-serif";
@@ -284,18 +426,60 @@ function openGraph() {
     window.addEventListener("resize", resize);
     resize();
 
-    startLayout({
-        library: document.getElementById("d3-runtime").src,
-        nodes: graph.nodes.map(node => ({ id: node.id, radius: node.radius })),
-        edges: graph.edges.map(edge => ({ source: edge.source, target: edge.target })),
-        ticks: graph.nodes.length < 300 ? 120 : 85
-    }, positions => {
-        graph.nodes.forEach((node, index) => { [node.x, node.y] = positions[index]; });
+    function applyLayout({ positions, groups: nextGroups }, radii) {
+        groups = nextGroups;
+        maxRadius = 0;
+        graph.nodes.forEach((node, index) => {
+            [node.x, node.y, node.group] = positions[index];
+            node.radius = radii[index];
+            maxRadius = Math.max(maxRadius, node.radius);
+        });
+        geometryDirty = true;
         hitIndex = d3.quadtree().x(node => node.x).y(node => node.y).addAll(graph.nodes);
+        fit.hidden = false;
         fitGraph();
         status.hidden = true;
-        fit.hidden = false;
-    });
+    }
+
+    function selectLayout(button) {
+        const mode = button.dataset.layout;
+        if (mode === layoutMode) return;
+        if (cancelLayout) cancelLayout();
+        layoutMode = mode;
+        for (const item of layoutButtons) item.setAttribute("aria-pressed", item === button);
+
+        const radii = graph.nodes.map(node => {
+            const degree = node.num / graph.maxNum;
+            if (mode !== "classic") return 3 + 7 * Math.sqrt(degree);
+            const weight = degree > 0.1 && degree < 0.5 ? degree * 2 : degree;
+            return 9 + 27 * Math.max(0.1, weight);
+        });
+        if (layouts.has(mode)) {
+            applyLayout(layouts.get(mode), radii);
+            return;
+        }
+        status.hidden = false;
+        status.textContent = "Laying out " + graph.nodes.length.toLocaleString() + " nodes…";
+        const ticks = mode === "classic" ? 180 : graph.nodes.length < 300 ? 120 : 85;
+        cancelLayout = startLayout({
+            library: document.getElementById("d3-runtime").src,
+            mode,
+            width,
+            maxDegree: graph.maxNum,
+            nodes: graph.nodes.map((node, index) => ({
+                id: node.id, num: node.num, type: node.type, radius: radii[index]
+            })),
+            edges: graph.edges.map(edge => ({ source: edge.source, target: edge.target })),
+            ticks: mode === "types" ? 0 : ticks
+        }, result => {
+            layouts.set(mode, result);
+            applyLayout(result, radii);
+        });
+    }
+
+    for (const button of layoutButtons) button.addEventListener("click", () => selectLayout(button));
+    layoutControls.hidden = false;
+    selectLayout(layoutButtons[0]);
 }
 
 document.addEventListener("DOMContentLoaded", openGraph, { once: true });

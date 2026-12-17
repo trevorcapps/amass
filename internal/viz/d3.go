@@ -26,6 +26,7 @@ type d3Node struct {
 	Num   int    `json:"num"`
 	Label string `json:"label"`
 	Color string `json:"color"`
+	Type  string `json:"type"`
 }
 
 type d3Graph struct {
@@ -57,7 +58,7 @@ func WriteD3Data(output io.Writer, nodes []Node, edges []Edge) error {
 		string(oam.ProductRelease):   "darkslategrey",
 		string(oam.Service):          "darkslategrey",
 		string(oam.TLSCertificate):   "deeppink",
-		string(oam.URL):              "azure",
+		string(oam.URL):              "steelblue",
 		siteProbeObservationType:     "slateblue",
 	}
 
@@ -68,6 +69,7 @@ func WriteD3Data(output io.Writer, nodes []Node, edges []Edge) error {
 			ID:    idx,
 			Label: node.Title,
 			Color: colors[node.Type],
+			Type:  node.Type,
 		})
 	}
 

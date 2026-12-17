@@ -89,6 +89,7 @@ func TestSiteProbeExportEscaping(t *testing.T) {
 	var graph d3Graph
 	require.NoError(t, json.Unmarshal([]byte(data), &graph))
 	require.Equal(t, details, graph.Nodes[0].Label)
+	require.Equal(t, siteProbeObservationType, graph.Nodes[0].Type)
 
 	out.Reset()
 	require.NoError(t, WriteDOTData(&out, nodes, nil))
