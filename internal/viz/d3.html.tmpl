@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OWASP Amass Network Mapping</title>
+    <script id="d3-runtime" src="https://d3js.org/d3.v4.min.js" defer></script>
+    <style>
+        body { margin: 0; font: 14px system-ui, sans-serif; }
+        canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+        canvas:active { cursor: grabbing; }
+        #controls { position: fixed; top: 12px; left: 12px; }
+        #fit { font: inherit; padding: 6px 10px; }
+        #status { padding: 6px 10px; background: white; }
+        #tooltip {
+            position: fixed;
+            top: 0;
+            left: 0;
+            box-sizing: border-box;
+            max-width: min(430px, calc(100vw - 16px));
+            padding: 8px 10px;
+            border: 1px solid #999;
+            border-radius: 4px;
+            background: white;
+            color: #111;
+            pointer-events: none;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="graph-canvas" aria-label="Amass network graph"></canvas>
+    <div id="controls">
+        <span id="status" role="status">Loading graph…</span>
+        <button id="fit" type="button" hidden>Fit graph</button>
+    </div>
+    <div id="tooltip" hidden></div>
+
+<script>
+/* global d3 */
+var graph = {{ . }};
+
+function makeSimulation(nodes, edges, ticks) {
+    return d3.forceSimulation(nodes).stop()
+        .alphaDecay(1 - Math.pow(0.001, 1 / ticks))
+        .force("link", d3.forceLink(edges).id(node => node.id).distance(44))
+        .force("charge", d3.forceManyBody().strength(-90).distanceMax(240))
+        .force("collide", d3.forceCollide(node => node.radius + 2))
+        .force("center", d3.forceCenter());
+}
+
+function layoutWorker() {
+    self.onmessage = event => {
+        const { library, nodes, edges, ticks } = event.data;
+        importScripts(library);
+        const simulation = makeSimulation(nodes, edges, ticks);
+        for (let i = 0; i < ticks; i++) simulation.tick();
+        self.postMessage(nodes.map(node => [node.x, node.y]));
+    };
+}
+
+function startLayout(input, finish) {
+    function layoutInFrames() {
+        const simulation = makeSimulation(input.nodes, input.edges, input.ticks);
+        let remaining = input.ticks;
+        function step() {
+            const deadline = performance.now() + 7;
+            do {
+                simulation.tick();
+                remaining--;
+            } while (remaining > 0 && performance.now() < deadline);
+            if (remaining > 0) requestAnimationFrame(step);
+            else finish(input.nodes.map(node => [node.x, node.y]));
+        }
+        requestAnimationFrame(step);
+    }
+
+    // A Blob worker lets the exported HTML open directly from the filesystem.
+    let workerURL;
+    let worker;
+    function cleanup() {
+        if (worker) worker.terminate();
+        if (workerURL) URL.revokeObjectURL(workerURL);
+    }
+    try {
+        const script = makeSimulation.toString() + "\n(" + layoutWorker.toString() + ")();";
+        workerURL = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
+        worker = new Worker(workerURL);
+        worker.onmessage = event => {
+            cleanup();
+            finish(event.data);
+        };
+        worker.onerror = event => {
+            event.preventDefault();
+            cleanup();
+            layoutInFrames();
+        };
+        worker.postMessage(input);
+    } catch (error) {
+        cleanup();
+        layoutInFrames();
+    }
+}
+
+function openGraph() {
+    const status = document.getElementById("status");
+    if (graph.nodes.length === 0) {
+        status.textContent = "No nodes to display.";
+        return;
+    }
+    if (typeof d3 === "undefined") {
+        status.textContent = "Could not load D3. Check your connection and reload.";
+        return;
+    }
+    status.textContent = "Laying out " + graph.nodes.length.toLocaleString() + " nodes…";
+    const canvas = document.getElementById("graph-canvas");
+    const context = canvas.getContext("2d");
+    const tooltip = document.getElementById("tooltip");
+    const fit = document.getElementById("fit");
+    const minScale = 0.001;
+    const maxScale = 8;
+    let transform = d3.zoomIdentity;
+    let width, height, pixelRatio;
+    let hitIndex, pointer, hovered, dragged;
+    let frame = 0;
+    let edgesPath, nodesByColor;
+    let geometryDirty = true;
+    const surface = d3.select(canvas);
+    const zoom = d3.zoom().scaleExtent([minScale, maxScale]).on("zoom", () => {
+        transform = d3.event.transform;
+        scheduleDraw();
+    });
+
+    for (const node of graph.nodes) {
+        node.radius = 3 + 7 * Math.sqrt(node.num / graph.maxNum);
+        node.edges = [];
+    }
+    for (const edge of graph.edges) {
+        edge.from = graph.nodes[edge.source];
+        edge.to = graph.nodes[edge.target];
+        edge.from.edges.push(edge);
+        if (edge.to !== edge.from) edge.to.edges.push(edge);
+    }
+
+    function resize() {
+        width = canvas.clientWidth;
+        height = canvas.clientHeight;
+        pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(width * pixelRatio);
+        canvas.height = Math.round(height * pixelRatio);
+        scheduleDraw();
+    }
+
+    function fitGraph() {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const node of graph.nodes) {
+            minX = Math.min(minX, node.x - node.radius);
+            minY = Math.min(minY, node.y - node.radius);
+            maxX = Math.max(maxX, node.x + node.radius);
+            maxY = Math.max(maxY, node.y + node.radius);
+        }
+        const scale = Math.max(minScale, Math.min(
+            2, Math.max(1, width - 48) / (maxX - minX), Math.max(1, height - 48) / (maxY - minY)
+        ));
+        surface.call(zoom.transform, d3.zoomIdentity
+            .translate((width - (minX + maxX) * scale) / 2, (height - (minY + maxY) * scale) / 2)
+            .scale(scale));
+    }
+
+    function findNode(point) {
+        if (!point || !hitIndex) return;
+        const [x, y] = transform.invert(point);
+        const minimum = 5 / transform.k;
+        const node = hitIndex.find(x, y, Math.max(10, minimum));
+        if (node && Math.hypot(node.x - x, node.y - y) <= Math.max(node.radius, minimum)) return node;
+    }
+
+    function addEdge(path, edge) {
+        path.moveTo(edge.from.x, edge.from.y);
+        path.lineTo(edge.to.x, edge.to.y);
+    }
+
+    function buildGeometry() {
+        // Reuse the same canvas paths during panning, zooming and hover.
+        edgesPath = new Path2D();
+        for (const edge of graph.edges) addEdge(edgesPath, edge);
+        nodesByColor = new Map();
+        for (const node of graph.nodes) {
+            const color = node.color || "#64748b";
+            if (!nodesByColor.has(color)) nodesByColor.set(color, new Path2D());
+            const path = nodesByColor.get(color);
+            path.moveTo(node.x + node.radius, node.y);
+            path.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
+        }
+        geometryDirty = false;
+    }
+
+    function scheduleDraw() {
+        if (hitIndex && !frame) frame = requestAnimationFrame(draw);
+    }
+
+    function draw() {
+        frame = 0;
+        if (geometryDirty) buildGeometry();
+        context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        context.clearRect(0, 0, width, height);
+        context.save();
+        context.translate(transform.x, transform.y);
+        context.scale(transform.k, transform.k);
+        context.lineWidth = 1 / transform.k;
+        context.strokeStyle = "#aab4bd";
+        context.stroke(edgesPath);
+
+        const active = dragged || findNode(pointer);
+        if (active) {
+            context.beginPath();
+            for (const edge of active.edges) addEdge(context, edge);
+            context.strokeStyle = "#4b5563";
+            context.stroke();
+        }
+        for (const [color, path] of nodesByColor) {
+            context.fillStyle = color;
+            context.fill(path);
+        }
+        context.restore();
+
+        if (active) {
+            // Labels for the active node's links stay legible at any zoom.
+            context.font = "12px system-ui, sans-serif";
+            context.textAlign = "center";
+            context.lineWidth = 3;
+            context.strokeStyle = "white";
+            context.fillStyle = "#283445";
+            for (const edge of active.edges) {
+                const x = transform.applyX((edge.from.x + edge.to.x) / 2);
+                const y = transform.applyY((edge.from.y + edge.to.y) / 2);
+                if (x < 0 || x > width || y < 0 || y > height) continue;
+                context.strokeText(edge.label, x, y);
+                context.fillText(edge.label, x, y);
+            }
+        }
+        showTooltip(active);
+    }
+
+    function showTooltip(node) {
+        if (node !== hovered) {
+            tooltip.hidden = !node;
+            if (node) tooltip.textContent = node.label;
+            hovered = node;
+        }
+        if (node) {
+            const x = Math.max(8, Math.min(transform.applyX(node.x) + 10, width - tooltip.offsetWidth - 8));
+            const y = Math.max(8, Math.min(transform.applyY(node.y) + 10, height - tooltip.offsetHeight - 8));
+            tooltip.style.transform = "translate(" + x + "px," + y + "px)";
+        }
+    }
+
+    surface.on("mousemove.hover", function () {
+        pointer = d3.mouse(this);
+        if (findNode(pointer) !== hovered) scheduleDraw();
+    }).on("mouseleave.hover", () => {
+        pointer = undefined;
+        scheduleDraw();
+    });
+    surface.call(d3.drag().subject(() => {
+        const node = findNode([d3.event.x, d3.event.y]);
+        if (node) return { node, x: transform.applyX(node.x), y: transform.applyY(node.y) };
+    }).on("start", () => {
+        dragged = d3.event.subject.node;
+        scheduleDraw();
+    }).on("drag", () => {
+        const node = d3.event.subject.node;
+        hitIndex.remove(node);
+        [node.x, node.y] = transform.invert([d3.event.x, d3.event.y]);
+        hitIndex.add(node);
+        geometryDirty = true;
+        scheduleDraw();
+    }).on("end", () => {
+        dragged = undefined;
+        scheduleDraw();
+    })).call(zoom);
+    fit.addEventListener("click", fitGraph);
+    window.addEventListener("resize", resize);
+    resize();
+
+    startLayout({
+        library: document.getElementById("d3-runtime").src,
+        nodes: graph.nodes.map(node => ({ id: node.id, radius: node.radius })),
+        edges: graph.edges.map(edge => ({ source: edge.source, target: edge.target })),
+        ticks: graph.nodes.length < 300 ? 120 : 85
+    }, positions => {
+        graph.nodes.forEach((node, index) => { [node.x, node.y] = positions[index]; });
+        hitIndex = d3.quadtree().x(node => node.x).y(node => node.y).addAll(graph.nodes);
+        fitGraph();
+        status.hidden = true;
+        fit.hidden = false;
+    });
+}
+
+document.addEventListener("DOMContentLoaded", openGraph, { once: true });
+</script>
+</body>
+</html>

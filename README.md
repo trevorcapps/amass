@@ -22,6 +22,8 @@ This fork can read a saved [SiteProbe](https://github.com/trevorcapps/siteprobe)
 
 Open `siteprobe.html` for the interactive D3 view, `siteprobe.gexf` in Gephi, or `siteprobe.dot` in Graphviz. The HTML view loads D3 from its CDN. Each observation shows HTTP status and version, timings, cache headers, TLS verification, and certificate details where available. The graph links URLs and redirects to DNS aliases, addresses, and certificates. Certificate nodes group observations with the same SHA-256 fingerprint.
 
+The HTML viewer lays out the graph in a background worker when the browser supports it. Hover over a node to read its details and the labels on its links. Drag the background to pan, scroll to zoom, and use **Fit graph** to bring the full graph back into view.
+
 Add `-d example.com -dir /path/to/amass-data` to overlay the report on an existing Amass graph and scope the report to that domain. Redirects recorded for an in-scope target remain visible when they lead to other domains. The `-since` option also filters SiteProbe rows by observation time. The import reads the CSV at export time and works with older reports. In standalone mode, graph generation reads the CSV without opening an asset database or contacting the reported hosts.
 
 ## Corporate Supporters

@@ -80,7 +80,7 @@ func TestSiteProbeExportEscaping(t *testing.T) {
 	nodes := []Node{{ID: 0, Type: siteProbeObservationType, Label: `hop "0"`, Title: details}}
 	var out bytes.Buffer
 	require.NoError(t, WriteD3Data(&out, nodes, nil))
-	require.Contains(t, out.String(), ".text(closeNode.label)")
+	require.Contains(t, out.String(), "tooltip.textContent = node.label")
 	_, data, ok := strings.Cut(out.String(), "var graph = ")
 	require.True(t, ok)
 	data, _, ok = strings.Cut(data, ";\n")
